@@ -30,59 +30,56 @@ The class maintains a mapping of cache partitions to handle scenarios where you 
 
 ## Usage Examples
 
-### Basic Usage
+### Register the cache
 
 ```csharp
-// Dependency injection setup services.AddMemoryCache(); services.AddScoped<ICacheAside, MemoryCacheAside>();
+using Edi.CacheAside.InMemory;
 
-public BlogService(ICacheAside cache)
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddInMemoryCacheAside(options =>
 {
-    _cache = cache;
-}
-
-public async Task<Post> GetPostAsync(Guid postId)
-{
-    return await _cache.GetOrCreateAsync("Post", postId.ToString(), async entry =>
-    {
-        entry.SlidingExpiration = TimeSpan.FromMinutes(30);
-        return await _repository.GetPostAsync(postId);
-    });
-}
-
-public void InvalidatePostCache(Guid postId)
-{
-    _cache.Remove("Post", postId.ToString());
-}
-
-public void InvalidateAllPosts()
-{
-    _cache.Remove("Post");
-}
-
+    options.DefaultExpiration = TimeSpan.FromMinutes(10);
+});
 ```
 
-### Partitioned Cache Management
+Inject `ICacheAside` into the services that use it. `AddInMemoryCacheAside` registers a singleton so requests share the same partition tracking and per-key locks.
+
+### Read and invalidate entries
 
 ```csharp
-// Cache different types of data in separate partitions 
-var userProfile = _cache.GetOrCreate("UserProfile", userId, entry => 
-{ 
-    entry.AbsoluteExpirationRelativeToNow TimeSpan.FromHours(1); 
-    return GetUserProfileFromDatabase(userId); 
-});
+public sealed class BlogService(ICacheAside cache)
+{
+    public string? GetSiteName() =>
+        cache.GetOrCreate("Site", "Name", () => "My Blog");
 
-var userSettings = _cache.GetOrCreate("UserSettings", userId, entry => 
-{ 
-    entry.SlidingExpiration = TimeSpan.FromMinutes(15); 
-    return GetUserSettingsFromDatabase(userId); 
-});
+    public Task<string?> GetPostTitleAsync(Guid postId) =>
+        cache.GetOrCreateAsync(
+            "Post",
+            postId.ToString(),
+            () => Task.FromResult($"Post {postId}"),
+            expiration: TimeSpan.FromMinutes(30));
 
-// Clear all user profile data but keep settings 
-_cache.Remove("UserProfile");
+    public void InvalidatePost(Guid postId) =>
+        cache.Remove("Post", postId.ToString());
 
-// Clear everything 
-_cache.Clear();
+    public void InvalidateAllPosts() => cache.Remove("Post");
+
+    public void ClearCache() => cache.Clear();
+}
 ```
+
+Pass an optional `TimeSpan` to set an absolute expiration for an entry. When it is omitted, the cache uses `DefaultExpiration`, if configured.
+
+### Limit cache size
+
+Each entry counts as one unit by default. Set `SizeLimit` when configuring dependency injection to cap the number of entries.
+
+```csharp
+builder.Services.AddMemoryCache(options => options.SizeLimit = 1_000);
+builder.Services.AddInMemoryCacheAside();
+```
+
+For custom units, set `CacheAsideOptions.GetEntrySize` to a function that returns a non-negative size for each value. Every writer to a shared size-limited `IMemoryCache` must supply an entry size in the same units as the limit. [ASP.NET Core memory cache size limits](https://learn.microsoft.com/en-us/aspnet/core/performance/caching/memory?view=aspnetcore-10.0#limit-cache-size-with-setsize-size-and-sizelimit)
 
 ## Thread Safety
 

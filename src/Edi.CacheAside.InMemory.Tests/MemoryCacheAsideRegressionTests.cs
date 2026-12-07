@@ -1,6 +1,7 @@
 #nullable enable
 
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace Edi.CacheAside.InMemory.Tests;
@@ -153,6 +154,57 @@ public class MemoryCacheAsideRegressionTests
         Assert.Equal(0, cache.ActiveKeyLockCount);
         Assert.Equal("retried", cache.GetOrCreate("posts", "sync", () => "retried"));
         Assert.Equal("retried", await cache.GetOrCreateAsync("posts", "async", () => Task.FromResult("retried")));
+    }
+
+    [Fact]
+    public async Task Dispose_WithPendingFactory_DoesNotWriteToSharedCache()
+    {
+        using var storage = new MemoryCache(new MemoryCacheOptions());
+        using var cache = new MemoryCacheAside(storage);
+        storage.Set("unrelated", "keep");
+        var finishFactory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = cache.GetOrCreateAsync("posts", "id", () => finishFactory.Task);
+        Assert.False(pending.IsCompleted);
+
+        cache.Dispose();
+        finishFactory.SetResult("loaded");
+
+        Assert.Equal("loaded", await pending.WaitAsync(Timeout, TestContext.Current.CancellationToken));
+        Assert.False(storage.TryGetValue("posts::id", out _));
+        Assert.Equal("keep", storage.Get<string>("unrelated"));
+        Assert.Empty(cache.CachePartitions);
+        Assert.Equal(0, cache.ActiveKeyLockCount);
+    }
+
+    [Fact]
+    public async Task GetOrCreate_WithSizeLimit_CachesSyncAndAsyncEntries()
+    {
+        using var storage = new MemoryCache(new MemoryCacheOptions { SizeLimit = 2 });
+        using var cache = new MemoryCacheAside(storage);
+
+        Assert.Equal("sync", cache.GetOrCreate("posts", "sync", () => "sync"));
+        Assert.Equal("async", await cache.GetOrCreateAsync("posts", "async", () => Task.FromResult("async")));
+
+        Assert.Equal(2, storage.Count);
+        Assert.Equal("sync", cache.GetOrCreate("posts", "sync", () => "unexpected"));
+        Assert.Equal("async", await cache.GetOrCreateAsync("posts", "async", () => Task.FromResult("unexpected")));
+    }
+
+    [Fact]
+    public async Task GetOrCreate_WithCustomEntrySize_UsesConfiguredUnits()
+    {
+        using var storage = new MemoryCache(new MemoryCacheOptions { SizeLimit = 10 });
+        using var cache = new MemoryCacheAside(storage, Options.Create(new CacheAsideOptions
+        {
+            GetEntrySize = value => Assert.IsType<string>(value).Length
+        }));
+
+        Assert.Equal("ok", cache.GetOrCreate("posts", "small", () => "ok"));
+        Assert.Equal("ok", storage.Get<string>("posts::small"));
+
+        const string largeValue = "eleven-char";
+        Assert.Equal(largeValue, await cache.GetOrCreateAsync("posts", "large", () => Task.FromResult(largeValue)));
+        Assert.False(storage.TryGetValue("posts::large", out _));
     }
 
     private sealed class ObservedMemoryCache(MemoryCache storage, Action<ICacheEntry> observe) : IMemoryCache

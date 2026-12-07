@@ -189,6 +189,7 @@ public class MemoryCacheAside(IMemoryCache memoryCache, IOptions<CacheAsideOptio
 
     private void SetCacheEntry<TItem>(CacheKey key, object memoryKey, KeyLock keyLock, TItem value, TimeSpan? expiration)
     {
+        var size = _options.GetEntrySize?.Invoke(value) ?? 1;
         lock (_stateLock)
         {
             if (_disposed || keyLock.Invalidated)
@@ -198,7 +199,8 @@ public class MemoryCacheAside(IMemoryCache memoryCache, IOptions<CacheAsideOptio
 
             var entryOptions = new MemoryCacheEntryOptions
             {
-                AbsoluteExpirationRelativeToNow = expiration ?? _options.DefaultExpiration
+                AbsoluteExpirationRelativeToNow = expiration ?? _options.DefaultExpiration,
+                Size = size
             };
             var registration = new CacheEntryRegistration();
             entryOptions.RegisterPostEvictionCallback((_, _, _, _) => OnEvicted(key, registration));
