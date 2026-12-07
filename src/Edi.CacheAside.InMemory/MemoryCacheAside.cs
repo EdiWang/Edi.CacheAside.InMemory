@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 using System.Collections.Concurrent;
 
@@ -6,21 +6,25 @@ namespace Edi.CacheAside.InMemory;
 
 public class MemoryCacheAside(IMemoryCache memoryCache, IOptions<CacheAsideOptions>? options = null) : ICacheAside
 {
-    /* Create Key-Value mapping for cache divisions to workaround
-     * https://github.com/aspnet/Caching/issues/422
-     * This blog will need cache keys for post ids or category ids and need to be cleared later
-     * Key               | Value
-     * ------------------+--------------------------------------
-     * PostCountCategory | { "<guid>", "<guid>", ... }
-     * Post              | { "<guid>", "<guid>", "<guid"> ... }
-     * General           | { "avatar", ... }
-     */
-    internal ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> CachePartitions { get; } = new();
+    internal ConcurrentDictionary<string, ConcurrentDictionary<string, CacheEntryRegistration>> CachePartitions { get; } = new();
 
     private readonly IMemoryCache _memoryCache = memoryCache ?? throw new ArgumentNullException(nameof(memoryCache));
     private readonly CacheAsideOptions _options = options?.Value ?? new CacheAsideOptions();
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _keyLocks = new();
-    private bool _disposed;
+    // Serialize writes, invalidation and index updates. Factories only hold the per-key semaphore.
+    private readonly object _stateLock = new();
+    private readonly Dictionary<CacheKey, KeyLock> _keyLocks = new();
+    private volatile bool _disposed;
+
+    internal int ActiveKeyLockCount
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _keyLocks.Count;
+            }
+        }
+    }
 
     public TItem? GetOrCreate<TItem>(string partition, string key, Func<TItem> factory, TimeSpan? expiration = null)
     {
@@ -30,30 +34,32 @@ public class MemoryCacheAside(IMemoryCache memoryCache, IOptions<CacheAsideOptio
 
         ThrowIfDisposed();
 
-        var cacheKey = BuildCacheKey(partition, key);
-
-        if (_memoryCache.TryGetValue(cacheKey, out TItem? cached))
+        var cacheKey = new CacheKey(partition, key);
+        var memoryKey = cacheKey.ToMemoryCacheKey();
+        if (_memoryCache.TryGetValue(memoryKey, out TItem? cached))
         {
             return cached;
         }
 
-        var semaphore = _keyLocks.GetOrAdd(cacheKey, _ => new SemaphoreSlim(1, 1));
-        semaphore.Wait();
+        var keyLock = RegisterKeyLock(cacheKey);
+        var lockTaken = false;
         try
         {
-            if (_memoryCache.TryGetValue(cacheKey, out cached))
+            keyLock.Semaphore.Wait();
+            lockTaken = true;
+            if (_memoryCache.TryGetValue(memoryKey, out cached))
             {
                 return cached;
             }
 
+            BeginFill(keyLock);
             var value = factory();
-            SetCacheEntry(cacheKey, value, partition, key, expiration);
-            AddToPartition(partition, key);
+            SetCacheEntry(cacheKey, memoryKey, keyLock, value, expiration);
             return value;
         }
         finally
         {
-            semaphore.Release();
+            ReleaseKeyLock(cacheKey, keyLock, lockTaken);
         }
     }
 
@@ -65,127 +71,206 @@ public class MemoryCacheAside(IMemoryCache memoryCache, IOptions<CacheAsideOptio
 
         ThrowIfDisposed();
 
-        var cacheKey = BuildCacheKey(partition, key);
-
-        if (_memoryCache.TryGetValue(cacheKey, out TItem? cached))
+        var cacheKey = new CacheKey(partition, key);
+        var memoryKey = cacheKey.ToMemoryCacheKey();
+        if (_memoryCache.TryGetValue(memoryKey, out TItem? cached))
         {
             return cached;
         }
 
-        var semaphore = _keyLocks.GetOrAdd(cacheKey, _ => new SemaphoreSlim(1, 1));
-        await semaphore.WaitAsync();
+        var keyLock = RegisterKeyLock(cacheKey);
+        var lockTaken = false;
         try
         {
-            if (_memoryCache.TryGetValue(cacheKey, out cached))
+            await keyLock.Semaphore.WaitAsync();
+            lockTaken = true;
+            if (_memoryCache.TryGetValue(memoryKey, out cached))
             {
                 return cached;
             }
 
+            BeginFill(keyLock);
             var value = await factory();
-            SetCacheEntry(cacheKey, value, partition, key, expiration);
-            AddToPartition(partition, key);
+            SetCacheEntry(cacheKey, memoryKey, keyLock, value, expiration);
             return value;
         }
         finally
         {
-            semaphore.Release();
+            ReleaseKeyLock(cacheKey, keyLock, lockTaken);
         }
     }
 
     public void Clear()
     {
-        ThrowIfDisposed();
-
-        var allKeys = CachePartitions
-            .SelectMany(kvp => kvp.Value.Keys.Select(key => BuildCacheKey(kvp.Key, key)))
-            .ToList();
-
-        foreach (var key in allKeys)
+        lock (_stateLock)
         {
-            _memoryCache.Remove(key);
+            ThrowIfDisposed();
+            ClearCore();
         }
-
-        CachePartitions.Clear();
-        _keyLocks.Clear();
     }
 
     public void Remove(string partition)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(partition);
-        ThrowIfDisposed();
-
-        if (!CachePartitions.TryGetValue(partition, out var cacheKeys))
-            return;
-
-        foreach (var key in cacheKeys.Keys)
+        lock (_stateLock)
         {
-            var cacheKey = BuildCacheKey(partition, key);
-            _memoryCache.Remove(cacheKey);
-            _keyLocks.TryRemove(cacheKey, out _);
-        }
+            ThrowIfDisposed();
+            foreach (var (cacheKey, keyLock) in _keyLocks)
+            {
+                if (cacheKey.Partition == partition)
+                {
+                    keyLock.Invalidated = true;
+                }
+            }
 
-        CachePartitions.TryRemove(partition, out _);
+            RemoveCachedPartition(partition);
+        }
     }
 
     public void Remove(string partition, string key)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(partition);
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
-        ThrowIfDisposed();
 
-        var cacheKey = BuildCacheKey(partition, key);
-        _memoryCache.Remove(cacheKey);
-        _keyLocks.TryRemove(cacheKey, out _);
+        lock (_stateLock)
+        {
+            ThrowIfDisposed();
+            var cacheKey = new CacheKey(partition, key);
+            if (_keyLocks.TryGetValue(cacheKey, out var keyLock))
+            {
+                keyLock.Invalidated = true;
+            }
 
+            RemoveCachedEntry(cacheKey);
+        }
+    }
+
+    private KeyLock RegisterKeyLock(CacheKey key)
+    {
+        lock (_stateLock)
+        {
+            ThrowIfDisposed();
+            if (!_keyLocks.TryGetValue(key, out var keyLock))
+            {
+                keyLock = new KeyLock();
+                _keyLocks.Add(key, keyLock);
+            }
+
+            keyLock.Users++;
+            return keyLock;
+        }
+    }
+
+    private void ReleaseKeyLock(CacheKey key, KeyLock keyLock, bool lockTaken)
+    {
+        if (lockTaken)
+        {
+            keyLock.Semaphore.Release();
+        }
+
+        lock (_stateLock)
+        {
+            if (--keyLock.Users == 0)
+            {
+                _keyLocks.Remove(key);
+                keyLock.Semaphore.Dispose();
+            }
+        }
+    }
+
+    private void BeginFill(KeyLock keyLock)
+    {
+        lock (_stateLock)
+        {
+            ThrowIfDisposed();
+            keyLock.Invalidated = false;
+        }
+    }
+
+    private void SetCacheEntry<TItem>(CacheKey key, object memoryKey, KeyLock keyLock, TItem value, TimeSpan? expiration)
+    {
+        lock (_stateLock)
+        {
+            if (_disposed || keyLock.Invalidated)
+            {
+                return;
+            }
+
+            var entryOptions = new MemoryCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = expiration ?? _options.DefaultExpiration
+            };
+            var registration = new CacheEntryRegistration();
+            entryOptions.RegisterPostEvictionCallback((_, _, _, _) => OnEvicted(key, registration));
+
+            _memoryCache.Set(memoryKey, value, entryOptions);
+            if (!registration.Evicted)
+            {
+                CachePartitions.GetOrAdd(key.Partition, _ => new())[key.Key] = registration;
+            }
+        }
+    }
+
+    private void OnEvicted(CacheKey key, CacheEntryRegistration registration)
+    {
+        lock (_stateLock)
+        {
+            registration.Evicted = true;
+            UntrackEntry(key, registration);
+        }
+    }
+
+    private void ClearCore()
+    {
+        foreach (var keyLock in _keyLocks.Values)
+        {
+            keyLock.Invalidated = true;
+        }
+
+        foreach (var partition in CachePartitions.Keys)
+        {
+            RemoveCachedPartition(partition);
+        }
+    }
+
+    private void RemoveCachedPartition(string partition)
+    {
         if (CachePartitions.TryGetValue(partition, out var keys))
         {
-            keys.TryRemove(key, out _);
-
-            if (keys.IsEmpty)
+            foreach (var key in keys.Keys)
             {
-                CachePartitions.TryRemove(partition, out _);
+                RemoveCachedEntry(new CacheKey(partition, key));
             }
         }
     }
 
-    private void SetCacheEntry<TItem>(string cacheKey, TItem value, string partition, string key, TimeSpan? expiration)
+    private void RemoveCachedEntry(CacheKey key)
     {
-        var entryOptions = new MemoryCacheEntryOptions();
+        _memoryCache.Remove(key.ToMemoryCacheKey());
+        UntrackEntry(key);
+    }
 
-        var effectiveExpiration = expiration ?? _options.DefaultExpiration;
-        if (effectiveExpiration.HasValue)
+    private void UntrackEntry(CacheKey key, CacheEntryRegistration? registration = null)
+    {
+        if (!CachePartitions.TryGetValue(key.Partition, out var partition))
         {
-            entryOptions.AbsoluteExpirationRelativeToNow = effectiveExpiration;
+            return;
         }
 
-        entryOptions.RegisterPostEvictionCallback((evictedKey, val, reason, state) =>
+        if (registration is null)
         {
-            RemoveFromPartition(partition, key);
-        });
-
-        _memoryCache.Set(cacheKey, value, entryOptions);
-    }
-
-    private void AddToPartition(string partitionKey, string cacheKey)
-    {
-        var partition = CachePartitions.GetOrAdd(partitionKey, _ => new ConcurrentDictionary<string, byte>());
-        partition.TryAdd(cacheKey, 0);
-    }
-
-    private void RemoveFromPartition(string partitionKey, string cacheKey)
-    {
-        if (CachePartitions.TryGetValue(partitionKey, out var partition))
+            partition.TryRemove(key.Key, out _);
+        }
+        else
         {
-            partition.TryRemove(cacheKey, out _);
+            partition.TryRemove(KeyValuePair.Create(key.Key, registration));
+        }
 
-            if (partition.IsEmpty)
-            {
-                CachePartitions.TryRemove(partitionKey, out _);
-            }
+        if (partition.IsEmpty)
+        {
+            CachePartitions.TryRemove(key.Partition, out _);
         }
     }
-
-    private static string BuildCacheKey(string partition, string key) => $"{partition}::{key}";
 
     private void ThrowIfDisposed()
     {
@@ -194,11 +279,32 @@ public class MemoryCacheAside(IMemoryCache memoryCache, IOptions<CacheAsideOptio
 
     public void Dispose()
     {
-        if (!_disposed)
+        lock (_stateLock)
         {
-            Clear();
-            _disposed = true;
+            if (!_disposed)
+            {
+                ClearCore();
+                _disposed = true;
+            }
         }
         GC.SuppressFinalize(this);
+    }
+
+    private readonly record struct CacheKey(string Partition, string Key)
+    {
+        public object ToMemoryCacheKey() =>
+            Partition.Contains(':') || Key.Contains(':') ? this : $"{Partition}::{Key}";
+    }
+
+    private sealed class KeyLock
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public int Users { get; set; }
+        public bool Invalidated { get; set; }
+    }
+
+    internal sealed class CacheEntryRegistration
+    {
+        public bool Evicted { get; set; }
     }
 }

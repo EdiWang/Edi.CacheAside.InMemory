@@ -86,10 +86,9 @@ _cache.Clear();
 
 ## Thread Safety
 
-The class uses `ConcurrentDictionary` and `ConcurrentBag` for thread-safe partition management. All operations are safe to call from multiple threads concurrently.
+Concurrent misses for the same partition and key share a successful cache fill. Removing a key, removing a partition, or clearing the cache prevents affected factories that are already running from caching their results. A caller whose factory was already running can still receive its result.
 
 ## Performance Considerations
 
-- **ConcurrentBag Duplicates**: The partition tracking may contain duplicate keys for performance reasons. This is acceptable as `ConcurrentBag` prioritizes performance over uniqueness.
-- **Memory Usage**: Partition metadata is kept in memory until explicitly cleared.
-- **Key Removal**: Individual key removal from partitions is not performed for efficiency, relying on partition-level or full cache clearing.
+- Partition tracking is updated when entries are removed or evicted.
+- Per-key locks are released after the last caller using them finishes.

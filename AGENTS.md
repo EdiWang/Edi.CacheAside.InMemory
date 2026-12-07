@@ -20,7 +20,7 @@ For packaging changes, run `dotnet pack --configuration Release -o nupkg` from `
 ## Cache behavior to preserve
 
 - `MemoryCacheAside` implements `ICacheAside`. Return cached values on hits. On misses, run the factory and cache its result. Keep sync and async calls coordinated by the same per-key lock so concurrent misses share a successful fill. Recheck the cache after acquiring the lock.
-- Keep the `partition::key` format and partition tracking. Preserve removal of a single key, a whole partition, and all entries managed by this wrapper. Keep partition tracking correct when entries are evicted.
+- Keep `partition::key` for segments without colons and use the structured key for segments containing colons. Preserve single-key, partition, and full invalidation. Affected factories already running may return their results to callers, but those results must stay out of the cache. Each eviction callback must remove only its own entry from partition tracking.
 - A per-call expiration overrides `CacheAsideOptions.DefaultExpiration`. Preserve absolute expiration and the existing behavior when neither value is set.
 - Keep `Dispose()` idempotent. Cache operations on a disposed instance throw `ObjectDisposedException` when called with valid arguments.
 
